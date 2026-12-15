@@ -63,7 +63,7 @@ snippysnappy --version
 
 ## Tray icon and bar integration
 
-While any snippysnappy window, pin or recording is open there is a tray icon (it appears about a second after the first window and goes away with the last one). Left click focuses the window you used last; right click lists windows (with their tabs), pins and recordings, and starts a new screenshot / recording / edit with options. Turn it off with `TRAY_ENABLED = False` in `~/.config/snippysnappy/config.py`.
+While any snippysnappy window, pin or recording is open there is a tray icon (it appears about a second after the first window and goes away with the last one). Left click hides every snippysnappy window (they are kept, not closed); click again to bring them back. Right click: **Show/Hide**, **Windows** (pick one; ● marks the last used), **Tabs** (jump to a tab of any window), **Pins**, **Screenshot**, **Record** and **Edit** submenus for starting something new (e.g. *Region, delayed*, *Window, ask audio*), and **Exit**, which closes every window, pin and recording and quits the program. Menus have no tooltip slot in the tray protocol, so Exit's explanation is in the icon's hover tooltip. Turn it off with `TRAY_ENABLED = False` in `~/.config/snippysnappy/config.py`.
 
 The icon is a standard StatusNotifierItem, so it needs a bar or panel with a tray: XFCE (xfce4-panel 4.16+, its Notification Area; needs dbusmenu support), KDE Plasma, GNOME (AppIndicator extension), waybar's `tray` module, quickshell, ags, hyprpanel and similar.
 
@@ -88,6 +88,18 @@ waybar example:
     "on-click-right": "snippysnappy --tray-do new:rec"
 }
 ```
+
+## Text extraction (OCR)
+
+Extract Text uses tesseract. The default engine (`OCR_ENGINE = "smart"`) reads the picture several ways at once (plain grey, darker / lighter than the surroundings, colour channels where coloured text sits on a background of similar brightness, unreadable spots such as highlighted words re-read on their own) and keeps the most confident reading of each word, so text on gradients, photos, coloured buttons and mixed light/dark panels comes out too. `OCR_ENGINE = "classic"` is the old single reading. Other languages: `OCR_LANGUAGES = "eng+deu"` (install the tesseract language data first).
+
+Two ways to use it, in picture and film windows alike (`OCR_UI` in the config):
+- `"boxes"` (default): like the Windows Snipping Tool. The words are found as soon as you open the tool and boxed on the picture; click a word, drag across words, double-click a line or press Ctrl+A, then Ctrl+C or Copy. Copy with nothing selected copies everything. Edit / Save opens the selection as editable text with Save Text.
+- `"classic"`: mark the area first - Mode Brush (paint over the text), Box or Ellipse (drag around it) - then Run OCR and review the text. A word the area only partly covers is read whole.
+
+## Sound effects (example plugin)
+
+`examples/plugins/sounds.py` turns every audio file in `~/.config/snippysnappy/sounds/` into an effect of the film window's Audio tool (Type menu: "Sound: ..."). Add a layer where the sound should play, pick the sound, and it is mixed on top of the recording from the layer's start (cut at the layer's end). It also works on recordings that have no audio. The plugin ships no sounds - bring your own. To install: copy the file to `~/.config/snippysnappy/plugins/`, put your sound files in `~/.config/snippysnappy/sounds/`, restart snippysnappy. An optional `sounds/sounds.txt` (`file | label | start gain in dB`, one per line) names the sounds and sets how loud each starts. Needs ffmpeg 4.4 or newer. Plugin authors: `c.mix_sound()` in the plugin API does the mixing (see the docstring of `snippysnappy/effects.py`).
 
 ## Dependencies
 

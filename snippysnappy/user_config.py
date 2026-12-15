@@ -49,6 +49,15 @@ changed - everything below is commented out and has no effect as-is.
 # VIDEO_FILE_EXTENSIONS = (".mkv", ".mp4", ".webm", ".mov", ".avi")
 # VIDEO_FUZZ_DIR = None
 
+# ---- text extraction ----
+# OCR_UI = "boxes"                   # "classic" (paint area, Run OCR, review) or "boxes" (Snipping-Tool style word boxes)
+# DEFAULT_OCR_MODE = "brush"         # Extract Text area tool: "brush" | "box" | "ellipse"
+# OCR_ENGINE = "smart"               # "smart" (several readings in parallel, best per word) or "classic" (old single reading)
+# OCR_LANGUAGES = ""                 # e.g. "eng" or "eng+deu" (installed ones: tesseract --list-langs)
+# OCR_MIN_CONFIDENCE = 55            # 0-100: lower keeps more text and more junk
+# OCR_PARALLEL = 0                   # tesseract processes at once (0 = CPU threads, max 8)
+# OCR_COLOUR_PASS = True             # read coloured text on similar-brightness backgrounds (only where needed)
+
 # ---- save folders ----
 # SNIPPYSNAPS_DIR = "~/Pictures/Snippysnaps"
 # SLOPPY_SNAPS_DIR = "~/Pictures/Sloppysnaps"

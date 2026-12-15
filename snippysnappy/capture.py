@@ -1103,6 +1103,12 @@ class _TkCancelPoller:
         self._deadline = time.monotonic() + delay
         w = self.win = tk.Toplevel(parent, class_="snippysnappy-delay")
         w.title("snippysnappy")
+        try:
+            from .icon import _load_app_icon, apply_app_icon
+            self._icon = _load_app_icon()      # keep a reference - Tk drops the icon if the image is garbage collected
+            apply_app_icon(w, self._icon)
+        except Exception:
+            log.exception("Delay countdown: could not set the window icon (non-fatal)")
         w.attributes("-topmost", True)
         w.configure(bg="#222222", padx=10, pady=8)
         self._label = tk.Label(w, text="", fg="#eeeeee", bg="#222222", font=("TkDefaultFont", 11))

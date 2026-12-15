@@ -139,6 +139,7 @@ def draw_text_runs(draw, stroke, x0=4, y0=2, box_w=None):
     size = stroke.get("font_size", TEXT_FONT_SIZE_DEFAULT)
     align = stroke.get("text_align", "left")
     runs = stroke.get("runs") or [{"text": stroke.get("text", ""), "color": None, "font": None, "size": None}]
+    para_align = stroke.get("para_align") or []      # per paragraph (explicit line): "left"/"center"/"right"/None
     lines = [[]]
     for run in runs:
         parts = run["text"].split("\n")
@@ -148,14 +149,17 @@ def draw_text_runs(draw, stroke, x0=4, y0=2, box_w=None):
             if part:
                 run_font = load_text_font(run.get("font") or base_family, run.get("size") or size)
                 lines[-1].append((part, run.get("color") or base_color, run_font))
+    line_align = [(para_align[i] if i < len(para_align) and para_align[i] else align) for i in range(len(lines))]
     if box_w is not None:
         avail_w = max(1, box_w - x0 * 2)
-        wrapped_lines = []
-        for line in lines:
-            wrapped_lines.extend(_wrap_line_tokens(line, avail_w))
-        lines = wrapped_lines
+        wrapped_lines, wrapped_align = [], []
+        for line, la in zip(lines, line_align):
+            subs = _wrap_line_tokens(line, avail_w)
+            wrapped_lines.extend(subs)
+            wrapped_align.extend([la] * len(subs))
+        lines, line_align = wrapped_lines, wrapped_align
     y = y0
-    for line in lines:
+    for line, align in zip(lines, line_align):
         ascents = [_font_ascent(font) for _, _, font in line]
         max_ascent = max(ascents) if ascents else _font_ascent(load_text_font(base_family, size))
         x = x0

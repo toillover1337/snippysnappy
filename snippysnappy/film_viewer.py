@@ -38,7 +38,7 @@ from .constants import (
     MAX_WINDOW_WIDTH, MAX_WINDOW_HEIGHT, SIDE_PANEL_WIDTH_RESERVE,
     MIN_CANVAS_DISPLAY_SIZE, SCROLLBAR_THICKNESS, AUTO_SCALE_TO_FIT, VIEWPORT_BORDER_FUDGE,
 )
-from .icon import _load_app_icon
+from .icon import _load_app_icon, apply_app_icon
 from .logging_setup import log, run_logged
 from .notify_toast import notify, timestamp
 from .dialogs import confirm_discard
@@ -320,7 +320,7 @@ class FilmApp:
         icon = _load_app_icon()
         self._app_icon_image = icon
         if icon is not None:
-            root.iconphoto(True, icon)
+            apply_app_icon(root, icon)
         root.configure(cursor="crosshair", bg="#1a1a1a")
         root.attributes("-topmost", True)
 
@@ -2009,7 +2009,9 @@ class FilmApp:
             text, err = "", False
             try:
                 from PIL import Image, ImageDraw
+                from .ocr import extract_text
                 target = img.convert("RGB")
+                mask = None
                 if strokes:
                     mask = Image.new("L", target.size, 0)
                     draw = ImageDraw.Draw(mask)
@@ -2019,21 +2021,7 @@ class FilmApp:
                         xs = [p[0] for p in pts]
                         ys = [p[1] for p in pts]
                         draw.rectangle([min(xs) - r, min(ys) - r, max(xs) + r, max(ys) + r], fill=255)
-                    target = Image.composite(target, Image.new("RGB", target.size, "white"), mask)
-                pre = _o_find("preprocess_for_ocr")
-                ocr = _o_find("ocr_image")
-                if ocr is None:
-                    raise RuntimeError("ocr_image not found")
-                if pre is not None:
-                    target = pre(target)
-                fd, tmp = tempfile.mkstemp(suffix=".png")
-                os.close(fd)
-                p = Path(tmp)
-                target.save(p)
-                try:
-                    text = ocr(p)
-                finally:
-                    p.unlink(missing_ok=True)
+                text = extract_text(target, mask)
             except Exception:
                 log.exception("Film viewer: OCR failed")
                 err = True
@@ -6157,11 +6145,13 @@ class FilmApp:
             return
         self._fp_stop_audio()
         n = int(getattr(self, "_aud_tracks", 0) or 0)
-        if not n:
+        if not n and not self._p31_virtual_audio():
             return
         try:
             off = self._play_i0 / max(self.fps, 1.0)
             parts, cur = self._p2_audio_chain(n, off)
+            if cur is None:
+                return
             self._aud_stream = _P2AudioPlay(self.video_path, off, parts, cur, self._fp_gain)
         except Exception:
             log.exception("Film viewer: could not start audio playback with layers (non-fatal)")
@@ -6202,8 +6192,37 @@ class FilmApp:
         on = [i for i, v in enumerate(vars_) if v.get()]
         self._p2_commit_edit(tracks=(None if len(on) == len(vars_) else on))
 
+    def _p31_sound_layers(self):
+        """Layers whose effect plays its own sound (plugins registered with adds_sound=True)."""
+        self._p2_state()
+        out = []
+        for l in self._p2_layers:
+            e = _p25_audio_eff(l.get("fx"))
+            if e is not None and getattr(e, "adds_sound", False):
+                out.append(l)
+        return out
+
+    def _p31_virtual_audio(self, n_real=None):
+        """A recording with no audio gets a silent track when it has sound layers (so a sound can be added to it)."""
+        n = int(getattr(self, "_aud_tracks", 0) or 0) if n_real is None else int(n_real)
+        return n <= 0 and bool(self._p31_sound_layers())
+
+    def _p31_virtual_chain(self, off):
+        """Audio graph for a film without audio: a silent track plus the layers, as (parts, last label)."""
+        ck = getattr(_p29_tls, "chunk", None)
+        layers = [l for l in self._p2_layers if self._p29_overlaps(l, ck)]      # none in this chunk: it still gets the silent track (every chunk needs the same streams)
+        if ck:
+            dur, shift = float(ck["read"]), float(ck["seek"])       # the chunk's input is read with -copyts: film time is the clock
+        else:
+            dur, shift = max(0.1, self._ed_dur() + 1.0 / max(float(self.fps), 1.0) - off), 0.0
+        src = f"anullsrc=r=48000:cl=stereo:d={dur:.3f}" + (f",asetpts=PTS+{shift:.4f}/TB" if shift else "")
+        items = [self._p3_filter(l, off) for l in layers]
+        return [src + "[asil]"] + _p31_audio_join("asil", items, "agl", "agx"), "agl"
+
     def _p2_audio_chain(self, n_aud, off=0.0):
         self._p2_state()
+        if n_aud <= 0:
+            return self._p31_virtual_chain(off) if self._p31_virtual_audio(n_aud) else ([], None)
         lst = self._ed5_audio_list(n_aud)
         parts, kept = [], []
         for i in range(n_aud):
@@ -6214,9 +6233,13 @@ class FilmApp:
             vol = float(a.get("vol", 1.0))
             if abs(vol - 1.0) > 0.001:
                 fl.append(f"volume={vol:.3f}")
-            fl += [self._p3_filter(l, off) for l in self._p2_layers
-                   if l.get("tracks") is not None and i in l["tracks"] and self._p29_overlaps(l, getattr(_p29_tls, "chunk", None))]
-            parts.append(f"[0:a:{i}]{','.join(fl) if fl else 'anull'}[a{i}]")
+            for l in self._p2_layers:
+                if l.get("tracks") is not None and i in l["tracks"] and self._p29_overlaps(l, getattr(_p29_tls, "chunk", None)):
+                    f = self._p3_filter(l, off)
+                    if isinstance(f, _AGraph) and l["tracks"] and i != min(l["tracks"]):
+                        continue            # a sound is mixed in once, not once per selected track
+                    fl.append(f)
+            parts += _p31_audio_join(f"0:a:{i}", fl, f"a{i}", f"ap{i}")
             kept.append(f"a{i}")
         if not kept:
             return parts, None
@@ -6228,7 +6251,7 @@ class FilmApp:
         allfl = [self._p3_filter(l, off) for l in self._p2_layers
                  if l.get("tracks") is None and self._p29_overlaps(l, getattr(_p29_tls, "chunk", None))]
         if allfl:
-            parts.append(f"[{cur}]{','.join(allfl)}[agl]")
+            parts += _p31_audio_join(cur, allfl, "agl", "agx")
             cur = "agl"
         return parts, cur
 
@@ -6249,7 +6272,7 @@ class FilmApp:
         self._p2_state()
         bg = "#222222"
         n = int(getattr(self, "_aud_tracks", 0) or 0)
-        if n <= 0:
+        if n <= 0 and not any(getattr(e, "adds_sound", False) for e in _fx.effects("audio")):
             tk.Label(o, text="No audio tracks found (or still checking)", fg="#aaaaaa", bg=bg).pack(side="left", padx=8)
             return
         from .side_panel import small_button, attach_tooltip
@@ -8107,10 +8130,15 @@ class FilmApp:
         t = f"(t+{off:.3f})" if off else "t"
         g = max(0.0, float(l.get("vol", 100))) / 100.0
         parts = []
-        if abs(g - 1.0) > 0.001:
-            parts.append(f"volume={g:.3f}:enable='between({t},{s:.3f},{en:.3f})'")
         try:
-            parts.append(_fx.build_audio(e, l.get("params"), s, en, off))
+            ck = getattr(_p29_tls, "chunk", None)
+            s0 = ck["seek"] if ck else off         # film time of the first sample this graph receives
+            frag = _fx.build_audio(e, l.get("params"), s, en, off, s0=s0, vol=g)
+            if _fx.is_audio_graph(frag):           # adds a sound (mix_sound): the layer volume belongs to that sound
+                return _AGraph(frag)
+            if abs(g - 1.0) > 0.001:
+                parts.append(f"volume={g:.3f}:enable='between({t},{s:.3f},{en:.3f})'")
+            parts.append(frag)
         except Exception:
             log.exception(f"Film effects: audio layer {l.get('name')!r} ({e.id}) could not be built - skipped")
         return ",".join(parts) or "anull"
@@ -8339,7 +8367,8 @@ class FilmApp:
         ck = {"a": a, "b": b}
         g = [plan["fps"], plan["r0"], plan["n"], repr(getattr(self, "_ed5_crop", None)), repr(getattr(self, "_ed5_scale", None)),
              repr(getattr(self, "_p13_out", None)), repr(getattr(self, "_p13_bg", None)), repr(self._p29_audio_tracks()),
-             [l.get("id") for l in self.film_layers], int(self.native_w), int(self.native_h), self._p29_file_stamps()]
+             [l.get("id") for l in self.film_layers], int(self.native_w), int(self.native_h), self._p29_file_stamps(),
+             bool(self._p31_virtual_audio())]        # a silent recording with sound layers: every chunk carries a silent track
         loc = [(round(a, 4), round(b, 4))]
         for l in self.film_layers:
             if self._p29_overlaps(l, ck):
@@ -9302,12 +9331,15 @@ class FilmApp:
         chain.append(f"[{last}]{','.join(post)}[vout]")
         audio_args = ["-an"]
         n_aud = _fa_audio_count(src)
-        if n_aud > 0:
+        if n_aud > 0 or self._p31_virtual_audio(n_aud):
             aparts, acur = self._p2_audio_chain(n_aud, 0.0)
             if acur is not None:
                 chain += aparts
                 if ck:
-                    chain.append(f"[{acur}]atrim=start={ck['a']:.4f}:end={ck['b']:.4f},asetpts=PTS-STARTPTS[aout]")
+                    # one fixed audio format in every chunk: the chunks are joined by stream copy, and a sound layer (mixed in at 48 kHz stereo)
+                    # would otherwise make some chunks a different format from the rest
+                    chain.append(f"[{acur}]atrim=start={ck['a']:.4f}:end={ck['b']:.4f},asetpts=PTS-STARTPTS,"
+                                 f"aformat=sample_rates=48000:channel_layouts=stereo[aout]")
                 elif tv:
                     chain.append(f"[{acur}]atrim={tparts},asetpts=PTS-STARTPTS[aout]")
                 else:
@@ -10090,6 +10122,35 @@ _P2_TYPES = [("fade_in", "Fade in"), ("fade_out", "Fade out"), ("mute", "Mute"),
 _P2_NAMES = dict(_P2_TYPES)
 
 
+class _AGraph:
+    """An audio plugin effect that is a graph fragment (it adds a second source, e.g. a sound file) rather than a plain filter."""
+    def __init__(self, frag):
+        self.frag = frag
+
+
+def _p31_audio_join(src, items, dst, tag):
+    """Graph parts that run `items` (filter strings and _AGraph fragments, in order) from label `src` to label `dst`."""
+    parts, chain, cur, n = [], [], src, 0
+
+    def flush(to):
+        nonlocal chain, cur
+        parts.append(f"[{cur}]{','.join(chain) if chain else 'anull'}[{to}]")
+        chain, cur = [], to
+
+    for it in items:
+        if isinstance(it, _AGraph):
+            n += 1
+            if chain:
+                flush(f"{tag}_c{n}")
+            out = f"{tag}_g{n}"
+            parts.append(it.frag.replace("__AS__", cur).replace("__AD__", out).replace("__AT__", f"{tag}_x{n}"))
+            cur = out
+        else:
+            chain.append(it)
+    flush(dst)
+    return parts
+
+
 class _P2AudioPlay(_FilmAudio):
     def __init__(self, path, start_seconds, parts, cur, gain_fn):
         self._gain_fn = gain_fn
@@ -10699,3 +10760,7 @@ _p41_installed = True
 # ---- one recoverable Escape for every film edit tool (same behaviour as the image editor) ----
 from . import esc_behavior as _esc_behavior
 _esc_behavior.install_film(FilmApp)
+
+
+from ._film_ocr import install as _film_ocr_install  # noqa: E402
+_film_ocr_install(FilmApp)

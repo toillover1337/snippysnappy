@@ -16,6 +16,7 @@ TOOLTIPS_ENABLED = True     # False = no hover descriptions on toolbar buttons (
 TOOLTIP_DELAY_MS = 500     # hover time before a tip appears.
 TOOLTIP_OVERRIDES = {}      # {"Copy": "text"} or {("film", "Copy"): "text"} - replaces a built-in tip; see tooltips.py.
 LEADER_ENABLED = True       # False = no leader key.
+LEADER_BLOCKED_IN_FIELDS = False   # True: the leader key types into single-line fields (size, file name) instead
 LEADER_KEY = "backslash"    # Tk keysym that starts a leader sequence, e.g. "backslash", "semicolon", "Control-space".
 LEADER_TIMEOUT_MS = 5000    # popup closes after this long without a key (0 = never).
 LEADER_BINDINGS = {}        # {"image": {"esb": "mode:snip:box", "xx": None}, "film": {...}} - see leader.py.
@@ -49,6 +50,27 @@ NOTIFICATION_BACKEND = "toast"   # "system" (notify-send),  or
                                  # "toast" (in-app toast is primary, falls
                                  # back to notify-send if it fails).
 OCR_RETURN_TO_TOOLBAR_AFTER_ACTION = True   # Set to False to close the app immediately instead "Close" on this screen always closes immediately either way.
+# ---- text extraction (OCR) ----
+SHOW_HELP_SETTINGS_ROW = True # Help and Settings buttons on the main toolbar's second row
+OCR_UI = "boxes"              # Extract Text: "classic" = paint / drag the area, Run OCR, review the text;
+                              # "boxes" = like the Windows Snipping Tool: words are found right away and boxed on the
+                              # picture, select them (click, drag, double-click a line, Ctrl+A) and copy (Ctrl+C)
+OCR_BOX_COLOR = "#00b4ff"     # outline / selection colour of the word boxes in OCR_UI = "boxes"
+DEFAULT_OCR_MODE = "brush"    # Extract Text area tool: "brush" (paint over the text) | "box" | "ellipse" (drag around it)
+OCR_ENGINE = "smart"          # "smart": reads the picture several ways in parallel (grey, darker / lighter than the
+                              # surroundings, colour channels where needed, unreadable spots re-read alone) and keeps the
+                              # most confident reading of each word - far better on colourful / busy backgrounds, mixed
+                              # light and dark panels and highlighted words. "classic": the old single-threshold reading
+                              # (faster, fine for plain text).
+OCR_LANGUAGES = ""            # tesseract languages, e.g. "eng" or "eng+deu" ("" = tesseract's default; see tesseract --list-langs)
+OCR_MAX_PIXELS = 6_000_000    # smart: pictures are enlarged (up to 3x) for small text, but to at most this many pixels (time)
+OCR_PARALLEL = 0              # smart: tesseract processes at once (0 = number of CPU threads, at most 8)
+OCR_MIN_CONFIDENCE = 55       # smart: drop lines tesseract is less sure of than this (0-100); lower = more text and more junk
+OCR_COLOUR_PASS = True        # smart: also read coloured text on a background of similar brightness (only where needed)
+OCR_INVERTED_PASS = False     # smart: one more reading of the inverted picture (rarely helps; costs time)
+OCR_LOCAL_DELTA = 16          # smart: how much darker / lighter than its surroundings a pixel must be to count as text
+OCR_RETRY_MAX = 40            # smart: at most this many unreadable spots are re-read on their own
+OCR_TIMEOUT_S = 60            # give up on one tesseract run after this long
 TOOLBAR_HEIGHT = 118   # reserves height for the 2-row
                        #toolbar screens.
 SIDE_PANEL_WIDTH_RESERVE = 210   # reserved in the initial window width

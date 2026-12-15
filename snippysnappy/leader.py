@@ -12,7 +12,7 @@ Defaults live in IMAGE_TREE / FILM_TREE below. Change them from ~/.config/snippy
     LEADER_BINDINGS = {"image": {"esb": "mode:snip:box", "xx": None}, "film": {...}}
         key sequence (one character per key) -> action, or None to remove a default binding.
 
-Actions: home | edit | tools | save | save:normal | save:sloppy | save:as | copy | tool:<snip|pen|text|shape|resize|audio|trim> |
+Actions: home | edit | tools | save | save:normal | save:sloppy | save:as | copy | help[:<page>] | settings | tool:<snip|pen|text|shape|resize|audio|trim> |
          mode:<tool>:<value> | ttool:<Button label in the Tools row> | noop:<note>
 While the popup is open: Esc cancels, Backspace goes up a level, Enter opens the current menu's own tool.
 The leader does nothing while a text box / entry field has focus.
@@ -73,6 +73,8 @@ def _image_tree():
         "s": M("Save", copy.deepcopy(_SAVE_KEYS), head="save"),
         "c": L("Copy", "copy"),
         "h": L("Home", "home"),
+        "?": L("Help", "help"),
+        "p": L("Settings", "settings"),
     })
 
 
@@ -98,6 +100,8 @@ def _film_tree():
         "s": M("Save", copy.deepcopy(_SAVE_KEYS), head="save"),
         "c": L("Copy", "copy"),
         "h": L("Home", "home"),
+        "?": L("Help", "help"),
+        "p": L("Settings", "settings"),
     })
 
 
@@ -187,9 +191,19 @@ _MODIFIER_KEYSYMS = {"Shift_L", "Shift_R", "Control_L", "Control_R", "Alt_L", "A
 
 
 def typing_focus(root):
+    """Is the user typing text right now? A multi-line text field (a text box being written, the extracted-text
+    editor) - the leader key is a character there. Single-line fields of the toolbar (size, file name) no longer
+    swallow the leader: focus often stays in one after Enter, and the leader then 'did nothing' for no visible reason."""
     try:
         w = root.focus_get()
-        return w is not None and w.winfo_class() in _TYPING_CLASSES
+        if w is None:
+            return False
+        cls = w.winfo_class()
+        if cls in ("Text",):
+            return True
+        if cls in _TYPING_CLASSES and _cfg("LEADER_BLOCKED_IN_FIELDS", False):
+            return bool(w.winfo_viewable())
+        return False
     except (KeyError, tk.TclError):
         return False
 
@@ -410,6 +424,17 @@ class LeaderPopup:
 # Drivers: turn an action string into calls on the window's own methods
 # ---------------------------------------------------------------------------
 
+def _help_or_settings(app, action):
+    head, _, rest = action.partition(":")
+    if head not in ("help", "settings"):
+        return False
+    from .prefs_help import open_help, open_settings
+    owner = getattr(app, "root", None)
+    log.info(f"Leader: {action}")
+    (open_help(owner, rest or None) if head == "help" else open_settings(owner))
+    return True
+
+
 def _find_button(widget, label):
     found = None
     for child in widget.winfo_children():
@@ -461,6 +486,8 @@ class ImageDriver:
 
     def run(self, action):
         a = self.app
+        if _help_or_settings(a, action):
+            return
         if getattr(a, "sel_coords", None) is None or getattr(a, "_ocr_overlay", None) is not None:
             log.info(f"Leader: ignoring {action!r} (no selection yet, or the extracted-text view is open)")
             return
@@ -541,6 +568,8 @@ class FilmDriver:
 
     def run(self, action):
         a = self.app
+        if _help_or_settings(a, action):
+            return
         head, _, rest = action.partition(":")
         log.info(f"Leader (film): {action}")
         if head == "home":
@@ -620,6 +649,18 @@ def install_leader(app, target, kind):
 
     def trigger(event):
         p = state["popup"]
+        if p is not None:
+            try:
+                shown = p.alive() and bool(p.win.winfo_viewable())
+            except Exception:
+                shown = False
+            if not shown:
+                log.info("Leader: the previous popup is gone / never showed - opening a new one")
+                try:
+                    p.close(restore_focus=False)
+                except Exception:
+                    pass
+                state["popup"] = p = None
         if p is not None:
             if p.alive() and time.monotonic() - p.opened < (int(_cfg("LEADER_TIMEOUT_MS", 5000) or 0) / 1000.0 + 3 if _cfg("LEADER_TIMEOUT_MS", 5000) else 3600):
                 return "break"

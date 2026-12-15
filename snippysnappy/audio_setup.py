@@ -5,7 +5,7 @@ import tkinter as tk
 
 from . import constants
 from .constants import WINDOW_TITLE_BASE, BUTTON_PADY
-from .icon import _load_app_icon
+from .icon import _load_app_icon, apply_app_icon
 from .logging_setup import log
 
 MODES = ("off", "desktop", "mic", "both")
@@ -81,7 +81,7 @@ def prompt_audio_choice():
     icon = _load_app_icon()
     root._snippy_icon = icon
     if icon is not None:
-        root.iconphoto(True, icon)
+        apply_app_icon(root, icon)
 
     sources = list_sources()
     desktop_names = [n for n, mon in sources if mon]

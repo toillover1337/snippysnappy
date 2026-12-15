@@ -37,13 +37,17 @@ _MENU_XML = ('<interface name="com.canonical.dbusmenu">'
 
 
 def icon_pixmaps(png_path, sizes=(22, 32, 48, 64)):
-    """[(w, h, ARGB32 bytes)] from the program icon - sent to the panel directly, so no icon theme install is needed."""
+    """[(w, h, ARGB32 bytes)]: the pre-drawn icons of those sizes (snippysnappy/icons/), sent to the panel directly so no
+    icon theme install is needed. Falls back to scaling `png_path` when a pre-drawn size is missing."""
     out = []
     try:
         from PIL import Image
-        src = Image.open(png_path).convert("RGBA")
         for n in sizes:
-            im = src.resize((n, n), Image.LANCZOS)
+            f = Path(__file__).resolve().parent / "icons" / f"icon-{n}.png"
+            if f.exists():
+                im = Image.open(f).convert("RGBA")
+            else:
+                im = Image.open(png_path).convert("RGBA").resize((n, n), Image.LANCZOS)
             r, g, b, a = im.split()
             out.append((n, n, Image.merge("RGBA", (a, r, g, b)).tobytes()))
     except Exception:
@@ -124,7 +128,7 @@ class SniTray:
         return {"Category": ("s", "ApplicationStatus"), "Id": ("s", "snippysnappy"), "Title": ("s", self.title),
                 "Status": ("s", "Active"), "WindowId": ("u", 0), "IconName": ("s", ""),
                 "IconPixmap": ("a(iiay)", self._pix), "ItemIsMenu": ("b", False), "Menu": ("o", MENU_PATH),
-                "ToolTip": ("(sa(iiay)ss)", ("", [], self.title, ""))}
+                "ToolTip": ("(sa(iiay)ss)", ("", [], self.title, "Click: hide / show the windows.  Right click > Exit: close everything and quit."))}
 
     def _activate(self, x, y):
         self.on_activate()

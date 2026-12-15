@@ -36,6 +36,7 @@ DESKTOP_FILE="${XDG_DATA_HOME:-$HOME/.local/share}/applications/snippysnappy.des
 OPEN_IMG_FILE="${XDG_DATA_HOME:-$HOME/.local/share}/applications/snippysnappy-open-image.desktop"
 OPEN_FILM_FILE="${XDG_DATA_HOME:-$HOME/.local/share}/applications/snippysnappy-open-recording.desktop"
 ICON_FILE="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/256x256/apps/snippysnappy.png"
+ICON_SIZES=(16 22 24 32 48 64 128 256)
 BACKUP_DIR="$INSTALL_DIR/backups"
 KEEP_BACKUPS=3
 PROGRAM_FILES=(snippysnappy snippysnappy.py snippysnappy-icon.png VERSION install.sh)
@@ -657,8 +658,17 @@ write_launchers() {
     body+=$'\n'"exec \"$PY\" \"\$HOME/.local/bin/snippysnappy.d/snippysnappy.py\" \"\$@\""
     write_if_changed "$WRAPPER" "$body" 755
     if [[ -f "$INSTALL_DIR/snippysnappy-icon.png" ]] && ! ((DRY)); then
-        mkdir -p "$(dirname "$ICON_FILE")" && cp -f "$INSTALL_DIR/snippysnappy-icon.png" "$ICON_FILE"
-        command -v gtk-update-icon-cache >/dev/null && gtk-update-icon-cache -q -t "${ICON_FILE%/256x256/*}" 2>/dev/null
+        # every pre-drawn size into the icon theme (small ones are scissors-only, drawn to stay readable); 256 = the main icon
+        local n src theme="${ICON_FILE%/256x256/*}"
+        for n in "${ICON_SIZES[@]}"; do
+            src="$INSTALL_DIR/snippysnappy/icons/icon-$n.png"
+            if [[ ! -f $src ]]; then
+                [[ $n == 256 ]] && src="$INSTALL_DIR/snippysnappy-icon.png" || continue
+            fi
+            mkdir -p "$theme/${n}x${n}/apps" && cp -f "$src" "$theme/${n}x${n}/apps/snippysnappy.png"
+        done
+        command -v gtk-update-icon-cache >/dev/null && gtk-update-icon-cache -q -f -t "$theme" 2>/dev/null
+        ok "app icon installed in ${#ICON_SIZES[@]} sizes (${theme/#$HOME/~}) - panels and bars cache icons: restart yours (xfce4-panel -r, waybar, ...) to see a changed one"
     fi
     write_if_changed "$DESKTOP_FILE" "[Desktop Entry]
 Type=Application
@@ -763,7 +773,8 @@ do_uninstall() {
     ((ASSUME_YES)) || ask "Uninstall snippysnappy?" n || exit 0
     local f
     for f in "${PROGRAM_FILES[@]}"; do [[ -e "$INSTALL_DIR/$f" ]] && run rm -rf -- "$INSTALL_DIR/$f"; done
-    for f in "$WRAPPER" "$DESKTOP_FILE" "$ICON_FILE" "$OPEN_IMG_FILE" "$OPEN_FILM_FILE"; do [[ -e "$f" ]] && run rm -f -- "$f"; done
+    for f in "$WRAPPER" "$DESKTOP_FILE" "$ICON_FILE" "$OPEN_IMG_FILE" "$OPEN_FILM_FILE" \
+             $(for n in "${ICON_SIZES[@]}"; do echo "${ICON_FILE%/256x256/*}/${n}x${n}/apps/snippysnappy.png"; done); do [[ -e "$f" ]] && run rm -f -- "$f"; done
     ok "program removed"
     [[ -d "$BACKUP_DIR" ]] && ask "Also delete backups of older versions?" n && run rm -rf -- "$BACKUP_DIR" && ok "backups removed"
     [[ -d "$HOME/.config/snippysnappy" ]] && ask "Also delete your settings (~/.config/snippysnappy)?" n &&

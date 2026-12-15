@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import tkinter as tk
 import uuid
@@ -17,7 +18,7 @@ from pathlib import Path
 from .constants import *
 from ._paths import INSTALL_DIR
 from .logging_setup import log, run_logged, popen_logged
-from .icon import _load_app_icon
+from .icon import _load_app_icon, apply_app_icon
 from . import paths_setup as _paths_setup
 from .capture import _X11EscapePoller, cached_open, wait_written as _wait_written
 from .capture import (BACKEND, get_monitors, monitor_at_point, capture_full_screen, capture_monitor, select_window_id)
@@ -307,7 +308,7 @@ class SelectorApp:
             root.title(WINDOW_TITLE_BASE)
             self._app_icon_image = _load_app_icon()   # keep a reference - Tk drops the icon if this gets garbage collected
             if self._app_icon_image is not None:
-                root.iconphoto(True, self._app_icon_image)
+                apply_app_icon(root, self._app_icon_image)
             self._set_geometry(f"{max(iw, MIN_WINDOW_WIDTH)}x{ih + TOOLBAR_HEIGHT}+{mx}+{my}")
             root.attributes("-topmost", True)
             root.configure(cursor="crosshair", bg="#1a1a1a")
@@ -630,6 +631,10 @@ class SelectorApp:
         self.canvas_x2, self.canvas_y2 = cw, ch
         self.canvas_bg_color = "white"
         self._canvas_active = True
+        # Screenshot position of capture-local (0, 0) - where every edit's coordinates are measured from. It stays put
+        # when the selection is changed afterwards (see _selection_changed_after_edits), so the edits stay where they
+        # were drawn on the picture while the captured area around them changes.
+        self._frame_origin = (int(self.sel_coords[0]), int(self.sel_coords[1]))
         log.debug(f"Canvas layer activated: matches capture at {cw}x{ch}")
 
     def _reset_canvas(self):
@@ -642,9 +647,17 @@ class SelectorApp:
         self.canvas_x2 = self.canvas_y2 = None
         self.canvas_bg_color = "white"
         self._canvas_active = False
+        self._frame_origin = None
         self._no_real_capture = False
         self._force_show_canvas_composite = False
         self.resize_target_layer = None
+
+    def _cap_shift(self):
+        """Capture-local position of the current capture crop: (0, 0) unless the selection moved after editing began."""
+        fo = getattr(self, "_frame_origin", None)
+        if not fo or not self.sel_coords:
+            return 0, 0
+        return int(self.sel_coords[0]) - fo[0], int(self.sel_coords[1]) - fo[1]
 
     def _canvas_dims(self):
         if None in (self.canvas_x1, self.canvas_x2, self.canvas_y1, self.canvas_y2):
@@ -718,8 +731,9 @@ class SelectorApp:
                 empty = False
             elif layer["kind"] == "capture" and not self._no_real_capture:
                 capture, _ = self._capture_rgba()
-                paste_x = int(round(-self.canvas_x1))
-                paste_y = int(round(-self.canvas_y1))
+                shx, shy = self._cap_shift()
+                paste_x = int(round(shx - self.canvas_x1))
+                paste_y = int(round(shy - self.canvas_y1))
                 self._composite_capture(canvas_img, capture, paste_x, paste_y)
                 empty = False
         return canvas_img
@@ -814,6 +828,7 @@ class SelectorApp:
         target.bind("<Escape>", self._handle_escape)
         target.bind("<Destroy>", self._cleanup_temp_files)
         target.bind("<Control-c>", lambda e: self._keybind_copy())
+        target.bind("<Control-a>", lambda e: self._ocrb_select_all() if getattr(self, "_ocrb_active", False) else None)
         target.bind("<Control-s>", lambda e: self._keybind_slop_save())
         target.bind("<Control-S>", lambda e: self._keybind_normal_save())
         target.bind("<Control-e>", lambda e: self._keybind_edit())
@@ -992,6 +1007,9 @@ class SelectorApp:
                 return
             if self.baked_image is not None and self.sel_coords is not None:
                 x1, y1, _, _ = (int(v) for v in self.sel_coords)
+                fo = getattr(self, "_frame_origin", None)
+                if fo and self._canvas_active and self.canvas_x1 is not None:
+                    x1, y1 = int(round(fo[0] + self.canvas_x1)), int(round(fo[1] + self.canvas_y1))
                 overlay = self.baked_image.convert("RGB") if self.baked_image.mode == "RGBA" else self.baked_image
                 mask = self.baked_image if self.baked_image.mode == "RGBA" else None
                 base.paste(overlay, (x1, y1), mask)
@@ -1165,7 +1183,12 @@ class SelectorApp:
             stroke["segment_ids"] = new_ids
 
     def _redraw_ocr_strokes_preview(self):
+        if getattr(self, "_ocrb_active", False):
+            self._ocrb_draw()
         for stroke in self.ocr_strokes:
+            if stroke.get("shape", "brush") != "brush":
+                self._ocr_draw_shape(stroke)
+                continue
             for seg_id in stroke.get("segment_ids", []):
                 self.canvas.delete(seg_id)
             new_ids = []
@@ -1260,6 +1283,7 @@ class SelectorApp:
         handle = self.hit_handle(cx, cy)
         if handle:
             self.active_handle = handle
+            self._sel_handle_orig = tuple(self.sel_coords) if self.sel_coords else None   # for "Proportional"
             self._log_if_slow("on_press(handle)", _t0)
             return
         self.clear_handles()
@@ -1344,6 +1368,13 @@ class SelectorApp:
             return
         r = self.on_release_base(event)
         try:
+            if before and before[0] is not None and self.sel_coords is not None and tuple(before[0]) != tuple(self.sel_coords):
+                if self._canvas_active and getattr(self, "_frame_origin", None) is not None:
+                    self._selection_changed_after_edits()
+                    self.draw_handles()
+        except Exception:
+            log.exception("re-framing the edited picture to the new selection failed (non-fatal)")
+        try:
             if before and before[0] is not None and before[1] == "window" and self.mode == "window" and tuple(before[0]) != tuple(self.sel_coords):
                 self._sel_stack().append(tuple(before[0]))
                 del self._sel_stack()[:-50]
@@ -1374,10 +1405,34 @@ class SelectorApp:
                 else:
                     self.transition_to_review()
             else:
+                self._selection_changed_after_edits()
                 self.draw_handles()
                 self.show_main_toolbar()
         self.active_handle = None
         self._log_if_slow("on_release", _t0, threshold=0.05)
+
+    def _selection_changed_after_edits(self):
+        """The selection was changed on the main toolbar after editing: the picture's area becomes the new selection
+        (cropped or extended - new screen area comes from the frozen screenshot), the edits stay exactly where they were
+        drawn. Before this, the capture was re-cut at the new corner while the edits kept their old offsets - they
+        slid around or vanished, and Copy / Save ignored the selection."""
+        if not self._canvas_active or getattr(self, "_frame_origin", None) is None or self.sel_coords is None:
+            return
+        if not (self.edit_strokes or self.baked_image is not None):
+            return
+        fo = self._frame_origin
+        x1, y1, x2, y2 = (int(round(v)) for v in self.sel_coords)
+        new = (x1 - fo[0], y1 - fo[1], x2 - fo[0], y2 - fo[1])
+        old = (self.canvas_x1, self.canvas_y1, self.canvas_x2, self.canvas_y2)
+        if tuple(int(round(v)) for v in old) == new or x2 - x1 < 2 or y2 - y1 < 2:
+            return
+        self._push_resize_undo_snapshot()
+        self.canvas_x1, self.canvas_y1, self.canvas_x2, self.canvas_y2 = new
+        self.sel_coords = (x1, y1, x2, y2)
+        if self.edit_strokes or self.baked_image is not None:
+            self._recompute_baked_image()
+        self._refresh_base_display()
+        log.info(f"Selection changed after editing: picture area is now {x2 - x1}x{y2 - y1} at {x1},{y1} (edits kept in place)")
 
     def _begin_delayed_recapture(self):
         """
@@ -1481,7 +1536,7 @@ class SelectorApp:
         new_win.title(WINDOW_TITLE_BASE)
         self._app_icon_image = _load_app_icon()
         if self._app_icon_image is not None:
-            new_win.iconphoto(True, self._app_icon_image)
+            apply_app_icon(new_win, self._app_icon_image)
         new_win.configure(cursor="crosshair", bg="#1a1a1a")
 
         self.root = new_win
@@ -1594,6 +1649,11 @@ class SelectorApp:
     def _keybind_copy(self):
         if self.sel_coords is None:
             return
+        if self._pending_text_widget is not None:
+            return                       # typing in a text box: Ctrl+C is the text's own copy
+        if getattr(self, "_ocrb_active", False) and self._ocr_overlay is None:
+            self._ocrb_copy(all_if_none=True)
+            return
         if self._ocr_overlay is not None:
             self.do_copy_text(self._ocr_overlay, self._ocr_text_widget)
         else:
@@ -1630,6 +1690,7 @@ class SelectorApp:
         if st and not self.edit_mode_active and not getattr(self, "resize_mode_active", False) and not getattr(self, "magnify_mode_active", False):
             self.sel_coords = st.pop()
             log.info(f"Selection undo: restored {self.sel_coords}")
+            self._selection_changed_after_edits()
             self.draw_handles()
             self.show_main_toolbar()
             return
@@ -1832,12 +1893,23 @@ class SelectorApp:
         log.info("Selection reset to full image")
         iw, ih = self.base_img_w, self.base_img_h
         self.sel_coords = (0, 0, iw, ih)
+        self._selection_changed_after_edits()
         self.draw_handles()
         self.show_main_toolbar()
 
     def resize_with_handle(self, name, canvas_x, canvas_y):
         x, y = self.canvas_to_img(canvas_x, canvas_y)
         x1, y1, x2, y2 = self.sel_coords
+        orig = getattr(self, "_sel_handle_orig", None)
+        if self.proportional_resize_var.get() and orig and name in ("nw", "ne", "sw", "se"):
+            # keep the selection's shape: scale from the opposite corner by the larger of the two stretches
+            ox1, oy1, ox2, oy2 = min(orig[0], orig[2]), min(orig[1], orig[3]), max(orig[0], orig[2]), max(orig[1], orig[3])
+            w0, h0 = max(1.0, ox2 - ox1), max(1.0, oy2 - oy1)
+            ax, ay = {"nw": (ox2, oy2), "ne": (ox1, oy2), "sw": (ox2, oy1), "se": (ox1, oy1)}[name]
+            sx, sy = {"nw": (-1, -1), "ne": (1, -1), "sw": (-1, 1), "se": (1, 1)}[name]
+            f = max(abs(x - ax) / w0, abs(y - ay) / h0, 4 / min(w0, h0))
+            x, y = ax + sx * w0 * f, ay + sy * h0 * f
+            x1, y1, x2, y2 = ox1, oy1, ox2, oy2
         if name == "nw":
             x1, y1 = x, y
         elif name == "ne":
@@ -1967,7 +2039,9 @@ class SelectorApp:
         main_row.pack(side="top", fill="x")
         if self.tools_row_expanded:
             self._build_tools_row(main_row, active=None, back=self.toggle_tools_row)
-            self._build_status_row(main_row, frame)
+            tr = self._build_status_row(main_row, frame)
+            if tr is not None:            # the blue crop handles resize the picture here too
+                self._pack_proportional_checkbox(tr)
             self.finish_toolbar_placement(frame)
             self.update_dimension_display()
             self._set_window_title("tools")
@@ -2009,7 +2083,9 @@ class SelectorApp:
             activebackground="#222222", activeforeground="white",
         ).pack(side="left", padx=(8, 0))
 
-        self._build_status_row(main_row, frame)
+        tr = self._build_status_row(main_row, frame)
+        if tr is not None:                # "Proportional" for the blue crop handles (corner drags keep the aspect ratio)
+            self._pack_proportional_checkbox(tr)
 
         if self.save_row_expanded:
             save_row = tk.Frame(frame, bg="#222222")
@@ -2017,6 +2093,13 @@ class SelectorApp:
             tk.Button(save_row, text="Save", pady=BUTTON_PADY, command=self.begin_normal_save).pack(side="left", padx=4, pady=4)
             tk.Button(save_row, text="Sloppy Save", pady=BUTTON_PADY, command=self.do_slop_save).pack(side="left", padx=4, pady=4)
             tk.Button(save_row, text="Save As\u2026", pady=BUTTON_PADY, command=self._save_as_image).pack(side="left", padx=4, pady=4)
+        elif SHOW_HELP_SETTINGS_ROW:
+            # the second row's resting state: Help and Settings (a top-row button's own choices replace them)
+            from .prefs_help import open_help, open_settings
+            hs_row = tk.Frame(frame, bg="#222222")
+            hs_row.pack(side="top", fill="x")
+            tk.Button(hs_row, text="Help", pady=BUTTON_PADY, command=lambda: open_help(self.root)).pack(side="left", padx=2, pady=4)
+            tk.Button(hs_row, text="Settings", pady=BUTTON_PADY, command=lambda: open_settings(self.root)).pack(side="left", padx=2, pady=4)
 
         self.finish_toolbar_placement(frame)
         self.update_dimension_display()
@@ -2485,6 +2568,8 @@ class SelectorApp:
             if name:
                 self._tx_rs = {"name": name, "box0": self._pending_text_box}
                 return "break"
+            if self._tx_mouse_press(event):
+                return "break"
         r_2 = self.edit_press_base(event)
         try:
             item = self.text_current_box_id
@@ -2519,7 +2604,12 @@ class SelectorApp:
             self._snip_press(x, y, screen_x, screen_y)
             return
         if self.draw_tool == "text":
-            if self._hit_test_and_start_drag(x, y, screen_x, screen_y):
+            if self.text_mode == "write":
+                # Write: a click on a text box only focuses it (its handles still resize it); a drag anywhere draws a new
+                # box; a double-click opens a box for typing (see _edit_double_click_base)
+                if self._tx_write_press(x, y, screen_x, screen_y):
+                    return
+            elif self._hit_test_and_start_drag(x, y, screen_x, screen_y):
                 return
             if self.text_mode == "select":
                 # Select mode: only moving/resizing existing text boxes is
@@ -2677,6 +2767,9 @@ class SelectorApp:
         )
 
     def edit_drag(self, event):
+        if getattr(self, "_tx_msel", None) is not None:
+            self._tx_mouse_drag(event)
+            return "break"
         r = self._edit_drag_tx2(event)
         try:
             if self.draw_tool == "pen" and self.pen_variant == "eraser" and self.edit_current_stroke:
@@ -2742,6 +2835,9 @@ class SelectorApp:
         self.edit_current_stroke["points"].append((x_2, y_2))
 
     def edit_release(self, event):
+        if getattr(self, "_tx_msel", None) is not None:
+            self._tx_msel = None
+            return "break"
         if getattr(self, "_tx_rs", None):
             self._tx_rs = None
             try:
@@ -2984,6 +3080,8 @@ class SelectorApp:
         runs = self._extract_text_runs()
         if any(r_4["color"] or r_4["font"] or r_4.get("size") for r_4 in runs):
             stroke["runs"] = runs
+        self._tx_fold_runs(stroke)
+        self._tx_store_para_align(stroke)
         r = stroke
         r["rotation"] = getattr(self, "_tx_rot", 0.0)
         return r
@@ -3079,6 +3177,17 @@ class SelectorApp:
         )
         self._pending_text_widget = text_widget
         self._pending_text_window_id = win_id
+        try:
+            text_widget.config(undo=True, autoseparators=True, maxundo=-1)
+        except tk.TclError:
+            pass
+        self._vim_count, self._vim_pending, self._vim_goal_x = "", "", None
+        self._tx_shown_fmt = None
+        if not getattr(self, "_tx_b3_bound", False):
+            self.canvas.bind("<ButtonPress-3>", self._tx_rmove_press, add="+")
+            self.canvas.bind("<B3-Motion>", self._tx_rmove_drag, add="+")
+            self.canvas.bind("<ButtonRelease-3>", self._tx_rmove_release, add="+")
+            self._tx_b3_bound = True
         text_widget.focus_set()
 
         self.text_vim_mode = "insert"
@@ -3170,10 +3279,10 @@ class SelectorApp:
             # a dropdown (Font, Fill, ...) is open: never finalize the text box underneath it, look again shortly
             self.canvas.after(150, self._maybe_confirm_text_entry_after_focus_change)
             return
-        tries = getattr(self, "_text_focus_retries", 0)
-        if nf is None and tries < 6:
-            self._text_focus_retries = tries + 1
-            self.canvas.after(150, self._maybe_confirm_text_entry_after_focus_change)
+        if nf is None:
+            # focus went to another program (pointer left the window with focus-follows-mouse, a click elsewhere):
+            # keep the box open as it is and look again later - only a click inside this window places it
+            self.canvas.after(300, self._maybe_confirm_text_entry_after_focus_change)
             return
         self._text_focus_retries = 0
         if self._pending_text_widget is None:
@@ -3242,6 +3351,7 @@ class SelectorApp:
         # must happen BEFORE it's cleared/destroyed below.
         if edit_index is not None:
             runs = self._extract_text_runs() if content.strip() else None
+            para_probe = self._tx_store_para_align({"text_align": self.text_align})   # read before the widget goes
             new_stroke = None
         else:
             runs = None
@@ -3266,6 +3376,10 @@ class SelectorApp:
                 log.info(f"Text element {edit_index} emptied while re-editing - removed")
             else:
                 stroke["text"] = content
+                if box:                                   # resized / moved / rotated while typing
+                    bx1, by1, bx2, by2 = box
+                    stroke["origin"], stroke["w"], stroke["h"] = (bx1, by1), bx2 - bx1, by2 - by1
+                    stroke["rotation"] = float(getattr(self, "_tx_rot", stroke.get("rotation", 0.0)) or 0.0)
                 stroke["font_size"] = self.text_font_size
                 stroke["font_family"] = self.text_font_family
                 stroke["color"] = self.draw_color
@@ -3275,6 +3389,11 @@ class SelectorApp:
                     stroke["runs"] = runs
                 elif "runs" in stroke:
                     del stroke["runs"]
+                self._tx_fold_runs(stroke)
+                stroke.pop("para_align", None)
+                stroke["text_align"] = para_probe.get("text_align", stroke["text_align"])
+                if para_probe.get("para_align"):
+                    stroke["para_align"] = para_probe["para_align"]
                 log.debug(
                     f"Text element {edit_index} updated: {len(content)} chars, "
                     f"font_size={stroke['font_size']}, font={stroke['font_family']}, bg_fill={stroke['bg_fill']}, "
@@ -3384,10 +3503,11 @@ class SelectorApp:
         other tool, and every other draw_tool value, ignores
         double-clicks entirely.
         """
-        if self.draw_tool != "text" or self.text_mode != "select":
+        if self.draw_tool != "text":
             return
         if self._pending_text_widget is not None:
-            return   # already editing something - a stray double-click shouldn't reopen a second one
+            self._tx_double_in_box(event)      # inside the open box: select the word
+            return
         x, y = self._event_to_capture_local(event)
         x, y = self.clamp_to_canvas(x, y)
         candidates = [
@@ -3403,8 +3523,16 @@ class SelectorApp:
     _VIM_NAV_KEYSYMS = {"Left", "Right", "Up", "Down", "Home", "End", "Next", "Prior"}
 
     def _vim_escape(self, event=None):
+        if self._vim_pending or self._vim_count:
+            self._vim_pending, self._vim_count = "", ""
+            return "break"
         if self.text_vim_mode == "insert":
             self._vim_enter_normal()
+            self._vim_clamp_normal()
+            self._vim_update_block_cursor()
+            return "break"
+        if self.text_vim_mode in ("visual", "visual_line"):
+            self._vim_enter_normal()          # visual -> normal (never cancels the box)
             return "break"
         return self._cancel_text_entry(event)
 
@@ -3545,58 +3673,7 @@ class SelectorApp:
         else:
             self._vim_update_block_cursor()
 
-    def _vim_on_key(self, event):
-        mode = getattr(self, "text_vim_mode", "insert")
-        if mode != "insert" and event.keysym == "x" and not (event.state & 0x4):
-            tw = self._pending_text_widget
-            if tw is not None:
-                if mode in ("visual", "visual_line"):
-                    try:
-                        cnt = len(tw.get("sel.first", "sel.last"))
-                        tw.delete("sel.first", "sel.last")
-                    except tk.TclError:
-                        cnt = 0
-                    log.info(f"Vim x: deleted {cnt} character(s) to void (register untouched)")
-                    self._vim_enter_normal()
-                else:
-                    if tw.compare("insert", "<", "end-1c") and tw.get("insert") != "\n":
-                        tw.delete("insert", "insert+1c")
-                        log.info("Vim x: deleted 1 character to void (register untouched)")
-                    self._vim_update_block_cursor()
-            return "break"
-        if self.text_vim_mode == "insert":
-            return None
-        keysym = event.keysym
-        if keysym == "i":
-            self._vim_enter_insert()
-            return "break"
-        if keysym == "v":
-            self._vim_enter_visual(linewise=False)
-            return "break"
-        if keysym == "V":
-            self._vim_enter_visual(linewise=True)
-            return "break"
-        if keysym == "y":
-            self._vim_yank()
-            return "break"
-        if keysym == "d":
-            self._vim_delete()
-            return "break"
-        if keysym == "p":
-            self._vim_paste()
-            return "break"
-        if keysym in ("h", "j", "k", "l"):
-            self._vim_move_hjkl(keysym)
-            return "break"
-        if keysym in self._VIM_NAV_KEYSYMS:
-            if self.text_vim_mode in ("visual", "visual_line"):
-                self.root.after_idle(self._vim_update_visual_selection)
-            else:
-                self.root.after_idle(self._vim_update_block_cursor)
-            return None
-        if event.char:
-            return "break"
-        return None
+    # key handling while typing in a text box: _text_vim.vim_on_key (attached at the end of this file)
 
     # ---- shapes ----
 
@@ -3891,9 +3968,15 @@ class SelectorApp:
 
     def pick_color(self, color):
         if self._pending_text_widget is not None and self._apply_text_span_format("color", color):
+            self._tx_after_format()
+            return
+        if self._tx_apply_to_focused("color", color):
+            self.draw_color = color
+            self.show_edit_toolbar()
             return
         self.draw_color = color
         if self._pending_text_widget is not None:
+            self._tx_clear_tags("col_")
             try:
                 self._pending_text_widget.config(fg=color, insertbackground=color)
             except tk.TclError:
@@ -3952,9 +4035,15 @@ class SelectorApp:
 
     def set_text_font_family(self, family):
         if self._pending_text_widget is not None and self._apply_text_span_format("font", family):
+            self._tx_after_format()
+            return
+        if self._tx_apply_to_focused("font_family", family):
+            self.text_font_family = family
+            self.show_edit_toolbar()
             return
         self.text_font_family = family
         if self._pending_text_widget is not None:
+            self._tx_whole_box_font("font", family)
             try:
                 self._pending_text_widget.config(font=(TEXT_FONT_FAMILIES[family]["tk"], self._pending_text_tk_size))
             except tk.TclError:
@@ -4382,8 +4471,9 @@ class SelectorApp:
                 return s.get("mode") == self.draw_tool
         else:
             return
+        editing = getattr(self, "_pending_text_edit_index", None)
         for i, stroke in enumerate(self.edit_strokes):
-            if not matches(stroke) or stroke.get("removed"):
+            if not matches(stroke) or stroke.get("removed") or i == editing:
                 continue
             if only_index is not None and i != only_index:
                 continue
@@ -4393,6 +4483,8 @@ class SelectorApp:
 
     def _start_snip_drag(self, index, mode, x, y):
         stroke = self.edit_strokes[index]
+        if stroke.get("mode") == "text" and self.draw_tool == "text" and self._snip_focused_index != index:
+            self._tx_sync_from_stroke(stroke)
         self._snip_drag_index = index
         self._snip_focused_index = index
         self._snip_drag_mode = mode
@@ -5058,9 +5150,14 @@ class SelectorApp:
         except (TypeError, ValueError):
             return False
         if self._pending_text_widget is not None and self._apply_text_span_format("size", new_size):
+            self._tx_after_format()
             return True
+        if self._tx_apply_to_focused("font_size", new_size):
+            self.text_font_size = new_size
+            return False
         self.text_font_size = new_size
         if self._pending_text_widget is not None:
+            self._tx_whole_box_font("size", new_size)
             self._pending_text_tk_size = self._logical_to_tk_size(new_size)
             try:
                 self._pending_text_widget.config(font=(TEXT_FONT_FAMILIES[self.text_font_family]["tk"], self._pending_text_tk_size))
@@ -5069,6 +5166,10 @@ class SelectorApp:
         return False
 
     def set_text_bg_fill(self, choice):
+        if self._tx_apply_to_focused("bg_fill", choice):
+            self.text_bg_fill = choice
+            self.show_edit_toolbar()
+            return None
         self.text_bg_fill = choice
         if self._pending_text_widget is not None:
             self._apply_text_fill_appearance(self._pending_text_widget, choice)
@@ -5085,14 +5186,20 @@ class SelectorApp:
         return r
 
     def set_text_align(self, choice):
-        self.text_align = choice
+        if self._tx_apply_to_focused("text_align", choice):
+            self.text_align = choice
+            self.show_edit_toolbar()
+            return
         if self._pending_text_widget is not None:
-            tw = self._pending_text_widget
+            # while typing: the paragraph the cursor is in (all paragraphs the selection touches)
+            self._tx_set_para_align(choice)
+            self.show_edit_toolbar()
             try:
-                tw.tag_configure("align", justify=choice)
-                tw.tag_add("align", "1.0", "end")
+                self._pending_text_widget.focus_set()
             except tk.TclError:
                 pass
+            return
+        self.text_align = choice
         self.show_edit_toolbar()
 
     def set_pen_width(self, val):
@@ -5396,8 +5503,8 @@ class SelectorApp:
             win.bind("<FocusOut>", _close_popup)
             win.focus_force()
 
-        btn_frame.bind("<Button-1>", _open_popup)
-        face_swatch.bind("<Button-1>", _open_popup)
+        for w in (btn_frame, face_swatch, face_label):
+            w.bind("<Button-1>", _open_popup)
         return btn_frame
 
     def show_edit_toolbar(self):
@@ -5492,7 +5599,7 @@ class SelectorApp:
     def _build_text_context_row(self, context_row):
         mode_options = [("select", "Select"), ("write", "Write")]
         self._pack_dropdown(context_row, "Mode", mode_options, self.text_mode, self.set_text_mode, width=7)
-        self._pack_color_swatches(context_row, PALETTE, self.draw_color, self.pick_color)
+        self._pack_color_swatches(context_row, PALETTE, self._tx_shown()[2], self.pick_color)
         self._pack_fill_dropdown(
             context_row, "Fill",
             [("transparent", "None"), ("white", "White"), ("black", "Black"), ("white_border", "White/Black"), ("black_border", "Black/White")],
@@ -5500,7 +5607,8 @@ class SelectorApp:
         )
 
         font_options = [(name, _short_font_label(name)) for name in TEXT_FONT_FAMILIES]
-        font_menu = self._pack_dropdown(context_row, "Font", font_options, self.text_font_family, self.set_text_font_family, width=7)
+        shown = self._tx_shown()
+        font_menu = self._pack_dropdown(context_row, "Font", font_options, shown[0], self.set_text_font_family, width=7)
         try:
             inner_menu = font_menu["menu"]
             for i, name in enumerate(TEXT_FONT_FAMILIES):
@@ -5509,7 +5617,7 @@ class SelectorApp:
             pass   # per-item font preview is a nicety, not load-bearing - fall back to the plain dropdown silently
 
         tk.Label(context_row, text="Size", fg="white", bg="#222222").pack(side="left", padx=(8, 2))
-        size_var = tk.StringVar(value=str(self.text_font_size))
+        size_var = tk.StringVar(value=str(shown[1]))
 
         def _commit_size(*_args):
             # set_text_font_size itself now handles both the per-span case
@@ -5575,7 +5683,7 @@ class SelectorApp:
         # Custom popup dropdown (not a tk.OptionMenu).
         pass
         align_options = [("left", "Left"), ("center", "Center"), ("right", "Right")]
-        self._pack_dropdown(context_row, "Align", align_options, self.text_align, self.set_text_align, width=6)
+        self._pack_dropdown(context_row, "Align", align_options, self._tx_shown()[3], self.set_text_align, width=6)
         self._pack_proportional_checkbox(context_row)
 
     def _show_split_mode_toolbar(self, frame):
@@ -5755,6 +5863,7 @@ class SelectorApp:
         return {
             "image_path": self.image_path,
             "sel_coords": self.sel_coords,
+            "frame_origin": getattr(self, "_frame_origin", None),
             "baked_image": self.baked_image,
             "edit_strokes": self._snapshot_strokes(self.edit_strokes),
             "ocr_strokes": list(self.ocr_strokes),
@@ -5796,6 +5905,7 @@ class SelectorApp:
             self.owned_temp_paths = still_owned
         self.image_path = snap["image_path"]
         self.sel_coords = snap["sel_coords"]
+        self._frame_origin = snap.get("frame_origin", getattr(self, "_frame_origin", None))
         self.baked_image = snap["baked_image"]
         self.edit_strokes = self._snapshot_strokes(snap["edit_strokes"])   # copied again so the snapshot itself stays pristine for repeated restores
         self.ocr_strokes = list(snap["ocr_strokes"])
@@ -6526,7 +6636,8 @@ class SelectorApp:
             elif layer["kind"] == "capture":
                 if not self._no_real_capture:
                     capture, _ = self._capture_rgba()
-                    self._composite_capture(base, capture, int(round(-ox)), int(round(-oy)))
+                    shx, shy = self._cap_shift()
+                    self._composite_capture(base, capture, int(round(shx - ox)), int(round(shy - oy)))
                     empty = False
             else:
                 if not holes_punched:
@@ -8967,6 +9078,8 @@ class SelectorApp:
     # ---- OCR paint mode ----
 
     def enter_ocr_paint_mode(self):
+        if str(OCR_UI).lower() == "boxes":
+            return self.enter_ocr_boxes_mode()
         log.info("Entering OCR paint mode")
         self._activate_canvas_if_needed()
         self.ocr_paint_mode_active = True
@@ -8977,6 +9090,8 @@ class SelectorApp:
         self.ocr_strokes = []
         self.ocr_current_stroke = None
         self._ocr_redo_stack = []
+        if not hasattr(self, "ocr_shape"):
+            self.ocr_shape = str(DEFAULT_OCR_MODE) if str(DEFAULT_OCR_MODE) in ("brush", "box", "ellipse") else "brush"
         self.clear_toolbar()
         self.canvas.unbind("<ButtonPress-1>")
         self.canvas.unbind("<B1-Motion>")
@@ -8989,8 +9104,19 @@ class SelectorApp:
     def ocr_paint_press(self, event):
         x, y = self._event_to_capture_local(event)
         x, y = self.clamp_to_canvas(x, y)
-        log.debug(f"OCR paint press at ({x},{y})")
-        self.ocr_current_stroke = {"points": [(x, y)], "width": self.ocr_brush_width, "segment_ids": []}
+        shape = getattr(self, "ocr_shape", "brush")
+        log.debug(f"OCR {shape} press at ({x},{y})")
+        self.ocr_current_stroke = {"shape": shape, "points": [(x, y)], "width": self.ocr_brush_width, "segment_ids": []}
+
+    def _ocr_draw_shape(self, stroke):
+        """Canvas item(s) for a Box / Ellipse OCR area (yellow outline, light yellow stipple inside)."""
+        for i in stroke.get("segment_ids", []):
+            self.canvas.delete(i)
+        (ax, ay), (bx, by) = stroke["points"][0], stroke["points"][-1]
+        x0, y0 = self.capturelocal_to_screen(min(ax, bx), min(ay, by))
+        x1, y1 = self.capturelocal_to_screen(max(ax, bx), max(ay, by))
+        make = self.canvas.create_rectangle if stroke.get("shape") == "box" else self.canvas.create_oval
+        stroke["segment_ids"] = [make(x0, y0, x1, y1, outline="yellow", width=2, fill="yellow", stipple="gray25")]
 
     def ocr_paint_drag(self, event):
         if not self.ocr_current_stroke:
@@ -8998,6 +9124,10 @@ class SelectorApp:
             return
         x, y = self._event_to_capture_local(event)
         x, y = self.clamp_to_canvas(x, y)
+        if self.ocr_current_stroke.get("shape", "brush") != "brush":
+            self.ocr_current_stroke["points"] = [self.ocr_current_stroke["points"][0], (x, y)]
+            self._ocr_draw_shape(self.ocr_current_stroke)
+            return
         lx, ly = self.ocr_current_stroke["points"][-1]
         if (x - lx) ** 2 + (y - ly) ** 2 < (MIN_POINT_DIST / self.display_scale) ** 2:
             return
@@ -9015,22 +9145,41 @@ class SelectorApp:
             return
         x, y = self._event_to_capture_local(event)
         x, y = self.clamp_to_canvas(x, y)
-        lx, ly = self.ocr_current_stroke["points"][-1]
+        st = self.ocr_current_stroke
+        if st.get("shape", "brush") != "brush":
+            (ax, ay) = st["points"][0]
+            st["points"] = [(ax, ay), (x, y)]
+            if abs(x - ax) * self.display_scale >= 4 and abs(y - ay) * self.display_scale >= 4:
+                self._ocr_draw_shape(st)
+                self.ocr_strokes.append(st)
+                self._ocr_redo_stack = []
+                log.debug(f"OCR {st['shape']} committed: {st['points']}")
+            else:
+                for i in st.get("segment_ids", []):
+                    self.canvas.delete(i)
+            self.ocr_current_stroke = None
+            return
+        lx, ly = st["points"][-1]
         if (x, y) != (lx, ly):
             clx, cly = self.capturelocal_to_screen(lx, ly)
             ccx, ccy = self.capturelocal_to_screen(x, y)
             seg_id = self.canvas.create_line(
-                clx, cly, ccx, ccy, fill="yellow", width=self._scaled_width(self.ocr_current_stroke["width"]),
+                clx, cly, ccx, ccy, fill="yellow", width=self._scaled_width(st["width"]),
                 capstyle=tk.ROUND, joinstyle=tk.ROUND, stipple="gray50",
             )
-            self.ocr_current_stroke["segment_ids"].append(seg_id)
-            self.ocr_current_stroke["points"].append((x, y))
+            st["segment_ids"].append(seg_id)
+            st["points"].append((x, y))
 
-        if len(self.ocr_current_stroke["points"]) > 1:
-            self.ocr_strokes.append(self.ocr_current_stroke)
+        if len(st["points"]) > 1:
+            self.ocr_strokes.append(st)
             self._ocr_redo_stack = []
-            log.debug(f"OCR paint stroke committed: {len(self.ocr_current_stroke['points'])} points, width={self.ocr_current_stroke['width']}")
+            log.debug(f"OCR paint stroke committed: {len(st['points'])} points, width={st['width']}")
         self.ocr_current_stroke = None
+
+    def _pick_ocr_shape(self, shape):
+        self.ocr_shape = shape
+        log.info(f"OCR area mode: {shape}")
+        self.show_ocr_toolbar()
 
     def set_ocr_brush_width(self, val):
         self.ocr_brush_width = int(float(val))
@@ -9051,6 +9200,12 @@ class SelectorApp:
         self.ocr_strokes = []
         self.ocr_current_stroke = None
         self.ocr_paint_mode_active = False
+        if getattr(self, "_ocrb_active", False):
+            self._ocrb_active = False
+            self.canvas.delete("ocrb")
+            self.canvas.unbind("<Double-Button-1>")
+            self.canvas.unbind("<Motion>")
+            self.canvas.config(cursor="")
         self.canvas.unbind("<ButtonPress-1>")
         self.canvas.unbind("<B1-Motion>")
         self.canvas.unbind("<ButtonRelease-1>")
@@ -9063,6 +9218,181 @@ class SelectorApp:
         self._leave_ocr_paint_mode()
         # See exit_measure_mode: return to Tools submenu, not root.
         self.show_main_toolbar(reset_tools_row=False)
+
+    # ---- Extract Text, "boxes" style (OCR_UI = "boxes"): Snipping-Tool-like - the text is found right away, every word
+    # gets a box on the picture, and you select words like in a document: click a word, drag across words, double-click
+    # a line, Ctrl+A all; Ctrl+C / Copy copies the selection (everything when nothing is selected).
+
+    def enter_ocr_boxes_mode(self):
+        log.info("Entering OCR boxes mode")
+        self._activate_canvas_if_needed()
+        self.ocr_paint_mode_active = True          # display refreshes call _redraw_ocr_strokes_preview -> our boxes
+        if self._sync_base_dims_for_mode():
+            self._recalculate_display(keep_position=True)
+        else:
+            self._refresh_base_display()
+        self.ocr_strokes, self.ocr_current_stroke, self._ocr_redo_stack = [], None, []
+        self._ocrb_active = True
+        self._ocrb_words, self._ocrb_sel, self._ocrb_anchor, self._ocrb_hover = [], set(), None, None
+        self._ocrb_state = "reading"
+        for seq in ("<ButtonPress-1>", "<B1-Motion>", "<ButtonRelease-1>", "<Double-Button-1>", "<Motion>"):
+            self.canvas.unbind(seq)
+        self.canvas.bind("<ButtonPress-1>", self._ocrb_press)
+        self.canvas.bind("<B1-Motion>", self._ocrb_drag)
+        self.canvas.bind("<ButtonRelease-1>", lambda e: None)
+        self.canvas.bind("<Double-Button-1>", self._ocrb_double)
+        self.canvas.bind("<Motion>", self._ocrb_motion)
+        self.show_ocr_toolbar()
+        target = self._flatten_rgba_for_processing(self.get_working_image()).convert("RGB")
+        job = self._ocrb_job = {"done": False, "result": None, "error": None}
+
+        def work():
+            try:
+                from .ocr import recognize
+                job["result"] = recognize(target)
+            except Exception as e:
+                log.exception("OCR (boxes) failed")
+                job["error"] = e
+            job["done"] = True
+
+        threading.Thread(target=work, daemon=True, name="ocr-boxes").start()
+        self.root.after(50, self._ocrb_poll, job)
+
+    def _ocrb_poll(self, job):
+        if job is not getattr(self, "_ocrb_job", None) or not getattr(self, "_ocrb_active", False):
+            return                                 # left the tool (or started again) meanwhile
+        if not job["done"]:
+            self.root.after(50, self._ocrb_poll, job)
+            return
+        if job["error"] is not None:
+            self._ocrb_state = "failed"
+            notify("Extract Text failed", "tesseract is not installed" if isinstance(job["error"], FileNotFoundError)
+                   else "see the log", blocking=False)
+        else:
+            self._ocrb_result = job["result"]
+            self._ocrb_words = list(job["result"].words)
+            self._ocrb_state = "ready"
+            log.info(f"OCR boxes: {len(self._ocrb_words)} words found")
+        self._ocrb_draw()
+        self.show_ocr_toolbar()
+
+    def _ocrb_screen_box(self, w):
+        x0, y0 = self.capturelocal_to_screen(self.canvas_x1 + w.x0, self.canvas_y1 + w.y0)
+        x1, y1 = self.capturelocal_to_screen(self.canvas_x1 + w.x1, self.canvas_y1 + w.y1)
+        return x0 - 2, y0 - 2, x1 + 2, y1 + 2
+
+    def _ocrb_draw(self):
+        self.canvas.delete("ocrb")
+        for i, w in enumerate(self._ocrb_words):
+            x0, y0, x1, y1 = self._ocrb_screen_box(w)
+            if i in self._ocrb_sel:
+                self.canvas.create_rectangle(x0, y0, x1, y1, outline=OCR_BOX_COLOR, width=1, fill=OCR_BOX_COLOR,
+                                             stipple="gray50", tags=("ocrb",))
+            else:
+                self.canvas.create_rectangle(x0, y0, x1, y1, outline=OCR_BOX_COLOR, width=2 if i == self._ocrb_hover else 1,
+                                             tags=("ocrb",))
+
+    def _ocrb_at(self, event, nearest=False):
+        """Index of the word under the pointer; with nearest=True the closest word (for drags that leave the text)."""
+        cx, cy = self._event_canvas_xy(event)
+        best, bd = None, None
+        for i, w in enumerate(self._ocrb_words):
+            x0, y0, x1, y1 = self._ocrb_screen_box(w)
+            dx = max(x0 - cx, 0, cx - x1)
+            dy = max(y0 - cy, 0, cy - y1)
+            if dx == 0 and dy == 0:
+                return i
+            d = dx * dx + 4 * dy * dy               # prefer the same line
+            if bd is None or d < bd:
+                best, bd = i, d
+        return best if nearest else None
+
+    def _ocrb_motion(self, event):
+        i = self._ocrb_at(event)
+        if i != self._ocrb_hover:
+            self._ocrb_hover = i
+            self.canvas.config(cursor="xterm" if i is not None else "")
+            self._ocrb_draw()
+
+    def _ocrb_press(self, event):
+        i = self._ocrb_at(event)
+        self._ocrb_anchor = i
+        self._ocrb_sel = {i} if i is not None else set()
+        self._ocrb_draw()
+        self.show_ocr_toolbar()
+
+    def _ocrb_drag(self, event):
+        if self._ocrb_anchor is None:
+            self._ocrb_anchor = self._ocrb_at(event)
+            if self._ocrb_anchor is None:
+                return
+        j = self._ocrb_at(event, nearest=True)
+        if j is None:
+            return
+        a, b = sorted((self._ocrb_anchor, j))
+        sel = set(range(a, b + 1))
+        if sel != self._ocrb_sel:
+            self._ocrb_sel = sel
+            self._ocrb_draw()
+            self.show_ocr_toolbar()
+
+    def _ocrb_double(self, event):
+        i = self._ocrb_at(event)
+        if i is None:
+            return
+        line = self._ocrb_words[i].line_id
+        self._ocrb_sel = {j for j, w in enumerate(self._ocrb_words) if w.line_id == line}
+        self._ocrb_draw()
+        self.show_ocr_toolbar()
+
+    def _ocrb_select_all(self):
+        self._ocrb_sel = set(range(len(self._ocrb_words)))
+        self._ocrb_draw()
+        self.show_ocr_toolbar()
+        return "break"
+
+    def _ocrb_text(self, all_if_none=True):
+        idx = sorted(self._ocrb_sel) or (list(range(len(self._ocrb_words))) if all_if_none else [])
+        out = []
+        for n, i in enumerate(idx):
+            w = self._ocrb_words[i]
+            out.append(("" if n == 0 else (w.sep if i - 1 in self._ocrb_sel or not self._ocrb_sel else ("\n" if "\n" in w.sep else " ")))
+                       + w.text)
+        return "".join(out)
+
+    def _ocrb_copy(self, all_if_none=True):
+        text = self._ocrb_text(all_if_none)
+        if not text:
+            notify("No text found", blocking=False)
+            return
+        copy_text_to_clipboard(text)
+        n = len(self._ocrb_sel) or len(self._ocrb_words)
+        log.info(f"OCR boxes: copied {n} word(s), {len(text)} chars")
+        notify("Text copied to clipboard", f"{n} word{'s' if n != 1 else ''}", blocking=False)
+
+    def _ocrb_open_review(self):
+        """The selection (or everything) on the old review screen: edit it, Save Text, Copy."""
+        self.show_ocr_result(self._ocrb_text(True))
+
+    def _show_ocr_boxes_toolbar(self, frame):
+        row = tk.Frame(frame, bg="#222222")
+        row.pack(side="top", fill="x")
+        st = getattr(self, "_ocrb_state", "reading")
+        if st == "reading":
+            tk.Label(row, text="Finding text\u2026", fg="#aaaaaa", bg="#222222").pack(side="left", padx=6, pady=8)
+            return
+        if st == "failed":
+            tk.Label(row, text="Text extraction failed (see the log)", fg="#ff4444", bg="#222222").pack(side="left", padx=6, pady=8)
+            return
+        n_sel = len(self._ocrb_sel)
+        tk.Button(row, text="Copy" if n_sel else "Copy all", pady=BUTTON_PADY,
+                  command=lambda: self._ocrb_copy(True)).pack(side="left", anchor="n", padx=2, pady=4)
+        tk.Button(row, text="Select all", pady=BUTTON_PADY, command=self._ocrb_select_all).pack(side="left", anchor="n", padx=2, pady=4)
+        tk.Button(row, text="Edit / Save\u2026", pady=BUTTON_PADY, command=self._ocrb_open_review).pack(side="left", anchor="n", padx=2, pady=4)
+        hint = (f"{n_sel} of {len(self._ocrb_words)} words selected" if n_sel else
+                f"{len(self._ocrb_words)} words - click, drag or double-click (line) to select" if self._ocrb_words
+                else "No text found")
+        tk.Label(row, text=hint, fg="#aaaaaa", bg="#222222").pack(side="left", anchor="n", padx=(6, 2), pady=8)
 
     def show_ocr_toolbar(self):
         self.clear_toolbar()
@@ -9078,13 +9408,24 @@ class SelectorApp:
         )
 
         self._build_status_row(main_row, frame)
+        if getattr(self, "_ocrb_active", False):
+            self._show_ocr_boxes_toolbar(frame)
+            self.finish_toolbar_placement(frame)
+            self._set_window_title("extract text")
+            return
         slider_row = tk.Frame(frame, bg="#222222")
         slider_row.pack(side="top", fill="x")
         tk.Button(slider_row, text="Run OCR", pady=BUTTON_PADY, command=self.run_ocr_with_mask).pack(side="left", anchor="n", padx=2, pady=4)
-        brush_var = tk.IntVar(value=self.ocr_brush_width)
-        self._pack_labeled_slider(slider_row, "Width", brush_var, 4, 60, self.set_ocr_brush_width, slider_length=80, anchor="n")
+        shape = getattr(self, "ocr_shape", "brush")
+        self._pack_dropdown(slider_row, "Mode", [("brush", "Brush"), ("box", "Box"), ("ellipse", "Ellipse")], shape,
+                            self._pick_ocr_shape, width=7)
+        if shape == "brush":
+            brush_var = tk.IntVar(value=self.ocr_brush_width)
+            self._pack_labeled_slider(slider_row, "Width", brush_var, 4, 60, self.set_ocr_brush_width, slider_length=80, anchor="n")
+        hint = {"brush": "Optionally paint over the text to extract", "box": "Optionally drag boxes around the text to extract",
+                "ellipse": "Optionally drag ellipses around the text to extract"}[shape]
         tk.Label(
-            slider_row, text="Optionally paint a region to extract",
+            slider_row, text=hint,
             fg="#aaaaaa", bg="#222222",
         ).pack(side="left", anchor="n", padx=(4, 2), pady=4)
 
@@ -9112,37 +9453,81 @@ class SelectorApp:
         log.info(f"Redid OCR stroke, {len(self.ocr_strokes)} total")
         self.show_ocr_toolbar()
 
-    def run_ocr_with_mask(self):
-        self.ocr_paint_mode_active = False
-        log.info(f"Running OCR ({'masked' if self.ocr_strokes else 'whole selection'}, {len(self.ocr_strokes)} stroke(s))")
+    def _ocr_mask(self, size):
+        """L mask (255 = read here) from the OCR strokes / shapes, in working-image pixels; None = the whole picture."""
+        if not self.ocr_strokes:
+            return None
         from PIL import Image, ImageDraw
-        target = self.get_working_image()
-        target = self._flatten_rgba_for_processing(target)
-
-        if self.ocr_strokes:
-            mask = Image.new("L", target.size, 0)
-            draw = ImageDraw.Draw(mask)
-            for stroke in self.ocr_strokes:
-                pts = [(px - self.canvas_x1, py - self.canvas_y1) for px, py in stroke["points"]]
+        mask = Image.new("L", size, 0)
+        draw = ImageDraw.Draw(mask)
+        for stroke in self.ocr_strokes:
+            pts = [(px - self.canvas_x1, py - self.canvas_y1) for px, py in stroke["points"]]
+            if not pts:
+                continue
+            xs = [p[0] for p in pts]
+            ys = [p[1] for p in pts]
+            kind = stroke.get("shape", "brush")
+            if kind in ("box", "rect"):
+                draw.rectangle([min(xs), min(ys), max(xs), max(ys)], fill=255)
+            elif kind == "ellipse":
+                draw.ellipse([min(xs), min(ys), max(xs), max(ys)], fill=255)
+            else:
                 width = stroke.get("width", OCR_BRUSH_WIDTH)
                 r = max(width / 2, OCR_MASK_MIN_PADDING)
-                xs = [p[0] for p in pts]
-                ys = [p[1] for p in pts]
-                box = [min(xs) - r, min(ys) - r, max(xs) + r, max(ys) + r]
-                draw.rectangle(box, fill=255)
-            white_bg = Image.new("RGB", target.size, "white")
-            target = Image.composite(target, white_bg, mask)
+                draw.rectangle([min(xs) - r, min(ys) - r, max(xs) + r, max(ys) + r], fill=255)
+        return mask
 
-        target = preprocess_for_ocr(target)
+    def run_ocr_with_mask(self):
+        """Read the text (in a worker thread - the smart engine takes a moment), then show the review screen."""
+        if getattr(self, "_ocr_busy", False):
+            return
+        self.ocr_paint_mode_active = False
+        log.info(f"Running OCR ({'masked' if self.ocr_strokes else 'whole selection'}, {len(self.ocr_strokes)} stroke(s))")
+        target = self._flatten_rgba_for_processing(self.get_working_image()).convert("RGB")
+        mask = self._ocr_mask(target.size)
+        self._ocr_busy = True
+        self._ocr_job = {"done": False, "result": None, "error": None}
+        job = self._ocr_job
+        self._set_window_title("reading text\u2026")
+        try:
+            self.root.config(cursor="watch")
+        except tk.TclError:
+            pass
 
-        fd, tmp_name = tempfile.mkstemp(suffix=".png")
-        os.close(fd)
-        tmp_path = Path(tmp_name)
-        target.save(tmp_path)
-        text = ocr_image(tmp_path)
-        tmp_path.unlink(missing_ok=True)
-        log.info(f"OCR result ready ({len(text)} chars), showing review screen")
-        self.show_ocr_result(text)
+        def work():
+            try:
+                from .ocr import recognize
+                job["result"] = recognize(target, mask)
+            except Exception as e:
+                log.exception("OCR failed")
+                job["error"] = e
+            job["done"] = True        # the Tk thread polls this - no Tk calls from here
+
+        threading.Thread(target=work, daemon=True, name="ocr").start()
+        self.root.after(50, self._ocr_poll)
+
+    def _ocr_poll(self):
+        job = getattr(self, "_ocr_job", None)
+        if job is None:
+            return
+        if not job["done"]:
+            self.root.after(50, self._ocr_poll)
+            return
+        self._ocr_busy = False
+        self._ocr_job = None
+        try:
+            self.root.config(cursor="")
+        except tk.TclError:
+            pass
+        if job["error"] is not None:
+            msg = "tesseract is not installed" if isinstance(job["error"], FileNotFoundError) else "see the log"
+            notify("Extract Text failed", msg, blocking=False)
+            self.show_ocr_toolbar()
+            return
+        res = job["result"]
+        self._ocr_last = res
+        log.info(f"OCR result ready ({len(res.text)} chars, {res.engine}), showing review screen")
+        self.show_ocr_result(res.text)
 
     def show_ocr_result(self, text):
         # Review screen: shows the extracted text, lets you copy/save it, or go
@@ -9585,7 +9970,7 @@ class SelectorApp:
 
     def _tx_draw_ui_2(self):
         self.canvas.delete("text_ui")
-        if self._pending_text_widget is None or not self._pending_text_box or self._pending_text_edit_index is not None:
+        if self._pending_text_widget is None or not self._pending_text_box:
             return
         cx1, cy1, cx2, cy2 = self._tx_box_canvas()
         p = _TX_PAD
@@ -9693,9 +10078,19 @@ class SelectorApp:
         self.text_bg_fill = stroke.get("bg_fill", self.text_bg_fill)
         self.text_align = stroke.get("text_align", self.text_align)
         self._recompute_baked_image(exclude_index=index)
+        self._pending_text_edit_index = index        # before _begin_text_entry: its handles are drawn for this box
+        self._snip_focused_index = None
+        self._clear_snip_handles()
         self._begin_text_entry(x1, y1, x1 + w, y1 + h)
         self._pending_text_edit_index = index
+        self._tx_rot = float(stroke.get("rotation", 0.0) or 0.0)
         self._insert_text_stroke_content(self._pending_text_widget, stroke)
+        self._tx_load_para_align(stroke)
+        try:
+            self._pending_text_widget.edit_reset()       # undo must not remove the text the box already had
+            self._pending_text_widget.mark_set("insert", "end-1c")
+        except tk.TclError:
+            pass
         log.info(f"Re-opened text element {index} for editing ({len(stroke.get('text', ''))} chars)")
         self.show_edit_toolbar()
         r_12 = None
@@ -9730,7 +10125,7 @@ class SelectorApp:
 
     def _tx_draw_ui(self):
         self._tx_clear_ui()
-        if self._pending_text_widget is None or not self._pending_text_box or self._pending_text_edit_index is not None:
+        if self._pending_text_widget is None or not self._pending_text_box:
             return
         before = len(self._snip_handle_ids)
         self._draw_single_snip_ui(self._tx_pseudo(), is_focused=False)
@@ -10274,7 +10669,8 @@ class SelectorApp:
             pass
 
     def _tp_layout_v5(self, stroke, content, w, h):
-        key = (content, repr(stroke.get("runs")), self.text_font_family, self.text_font_size, self.text_align, w, h)
+        key = (content, repr(stroke.get("runs")), repr(stroke.get("para_align")), self.text_font_family, self.text_font_size,
+               self.text_align, w, h)
         c = getattr(self, "_tp_lay5", None)
         if c is not None and c[0] == key:
             return c[1]
@@ -11224,3 +11620,7 @@ _p33_pan_drag = SelectorApp._pan_drag
 
 # ---- patch 41: the _pN_ monkeypatch chains are folded into plain class methods ----
 _p41_installed = True
+
+
+from ._text_vim import install as _text_vim_install  # noqa: E402
+_text_vim_install(SelectorApp)

@@ -4,7 +4,7 @@ import tkinter as tk
 from pathlib import Path
 
 from .constants import WINDOW_TITLE_BASE, BUTTON_PADY
-from .icon import _load_app_icon
+from .icon import _load_app_icon, apply_app_icon
 from .logging_setup import log
 from .fuzzy_open import fuzzy_search_images, is_image_file, resolve_open_path
 
@@ -39,7 +39,7 @@ class OpenPromptApp:
         root.attributes("-topmost", True)   # matches every other snippysnappy window
         self._app_icon_image = _load_app_icon()   # keep a reference - Tk drops the icon if this gets garbage collected
         if self._app_icon_image is not None:
-            root.iconphoto(True, self._app_icon_image)
+            apply_app_icon(root, self._app_icon_image)
 
         top = tk.Frame(root, bg="#1a1a1a")
         top.pack(side="top", fill="x", padx=12, pady=(12, 4))
@@ -367,7 +367,7 @@ class GuiPromptApp:
         root.attributes("-topmost", True)
         self._app_icon_image = _load_app_icon()
         if self._app_icon_image is not None:
-            root.iconphoto(True, self._app_icon_image)
+            apply_app_icon(root, self._app_icon_image)
 
         top = tk.Frame(root, bg="#1a1a1a")
         top.pack(side="top", fill="x", padx=12, pady=(12, 4))
@@ -559,7 +559,7 @@ class DelayPromptApp:
         root.attributes("-topmost", True)
         self._app_icon_image = _load_app_icon()
         if self._app_icon_image is not None:
-            root.iconphoto(True, self._app_icon_image)
+            apply_app_icon(root, self._app_icon_image)
 
         frame = tk.Frame(root, bg="#1a1a1a")
         frame.pack(padx=20, pady=16)

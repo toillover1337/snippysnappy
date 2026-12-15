@@ -26,6 +26,11 @@ Minimal plugin (an audio effect; it also shows up in the Audio tool's Type menu)
 default_len = how long a new layer is, in seconds, starting at the playhead (default 1.0). Use default_len=None for an
 effect that should cover the whole film (bass boost, EQ, ...) - without it the effect only affects ONE second.
 
+For kind="audio", build(c) normally returns a plain ffmpeg filter chain (above). To ADD a sound instead (an air horn, a gong ...),
+return a graph fragment that writes [c.dst] - c.mix_sound(path, gain_db, fade_out, duck_db) builds one: it plays the sound file at
+the layer's start, cut at the layer's end, on top of the film's audio (the layer's volume slider scales the sound). The film needs
+at least one audio track unless the effect is registered with adds_sound=True (then a silent recording works too). See the "sounds" example plugin (examples/plugins/sounds.py in the source tree).
+
 For kind="video", build(c) returns either a plain ffmpeg filter chain ("vignette=angle=0.6:enable='...'"), or a full
 graph fragment that reads label c.src and writes label c.dst (use c.tmp("a") for extra unique labels):
 
@@ -133,8 +138,9 @@ class Param:
 
 
 class Effect:
-    def __init__(self, id, kind, label, build, params=(), default_len=1.0, source="built-in"):
+    def __init__(self, id, kind, label, build, params=(), default_len=1.0, source="built-in", adds_sound=False):
         self.id, self.kind, self.label, self.build = id, kind, label, build
+        self.adds_sound = bool(adds_sound)       # an audio effect that brings its own sound (c.mix_sound): works on a film with no audio too
         self.params = list(params)
         self.default_len = None if default_len is None else float(default_len)   # None = whole runtime
         self.source = source
@@ -147,8 +153,10 @@ class Effect:
         return {p.key: p.coerce(stored.get(p.key, p.default)) for p in self.params}
 
 
-def register_effect(id, kind, label, build, params=(), default_len=1.0):
-    """Add an effect. Raises ValueError for a bad definition (the plugin loader logs it and moves on)."""
+def register_effect(id, kind, label, build, params=(), default_len=1.0, adds_sound=False):
+    """Add an effect. Raises ValueError for a bad definition (the plugin loader logs it and moves on).
+    adds_sound=True marks an audio effect that plays its own sound (it uses c.mix_sound): such a layer also works on a recording
+    that has no audio - the film gets a silent track for it."""
     if not isinstance(id, str) or not _ID_RE.match(id):
         raise ValueError(f"effect id {id!r}: use lowercase letters, digits and underscores (start with a letter)")
     if kind not in _KINDS:
@@ -163,7 +171,7 @@ def register_effect(id, kind, label, build, params=(), default_len=1.0):
     keys = [p.key for p in ps]
     if len(set(keys)) != len(keys):
         raise ValueError(f"effect {id!r}: duplicate parameter keys")
-    _REG[id] = Effect(id, kind, str(label or id), build, ps, default_len, _current)
+    _REG[id] = Effect(id, kind, str(label or id), build, ps, default_len, _current, adds_sound=adds_sound and kind == "audio")
     return _REG[id]
 
 
@@ -187,16 +195,37 @@ def set_clip_cache(path):
     _clip_cache.dir = path
 
 
+_AMIX_NORMALIZE = None
+
+
+def _amix_has_normalize():
+    """True when this ffmpeg's amix has the normalize option (4.4+); checked once."""
+    global _AMIX_NORMALIZE
+    if _AMIX_NORMALIZE is None:
+        try:
+            out = subprocess.run(["ffmpeg", "-hide_banner", "-h", "filter=amix"], capture_output=True, timeout=10).stdout
+            _AMIX_NORMALIZE = b"normalize" in out
+        except Exception:
+            _AMIX_NORMALIZE = True
+    return _AMIX_NORMALIZE
+
+
 class Ctx:
     """What build() receives."""
 
-    def __init__(self, eff, params, start, end, kind, src=None, dst=None, tag="fx", off=0.0, width=0, height=0, fps=25.0, duration=0.0):
+    def __init__(self, eff, params, start, end, kind, src=None, dst=None, tag="fx", off=0.0, width=0, height=0, fps=25.0, duration=0.0,
+                 s0=None, vol=1.0):
         self.eff = eff
         self.p = eff.values(params)
         self.start, self.end = float(start), float(end)
         self.kind = kind
         self.src, self.dst = src, dst
         self._tag = tag
+        self.off = float(off)
+        # film time (seconds) of the first sample of the audio stream this graph sees: playback and preview start mid-film, so
+        # a sound placed at `start` has to be delayed by start - s0 (negative: the stream already began inside the sound)
+        self.s0 = self.off if s0 is None else float(s0)
+        self.vol = float(vol)          # the layer's volume slider as a factor (1.0 = 100 %)
         self.t = f"(t+{off:.3f})" if off else "t"
         # 2 ms of slack each side: a frame exactly on the boundary (e.g. the last frame) is not lost to rounding
         self.enable = f"between({self.t},{self.start - 0.002:.4f},{self.end + 0.002:.4f})"
@@ -214,6 +243,44 @@ class Ctx:
         return (f"[{self.src}]split[{a}][{b}];"
                 f"[{b}]drawbox=x=0:y=0:w=iw:h=ih:color={color}:t=fill[{c}];"
                 f"[{a}][{c}]blend=all_expr='{expr}':enable='{self.enable}'[{self.dst}]")
+
+    # ---- audio: play a sound file on top of the film's own sound ----
+
+    def mix_sound(self, path, gain_db=0.0, fade_out=0.03, duck_db=0.0):
+        """Audio graph fragment (reads c.src, writes c.dst): play the sound file `path` starting at the layer's start, cut at the
+        layer's end (with a `fade_out` seconds fade so the cut does not click), on top of the film's own audio. `duck_db` > 0 turns
+        the film's own audio down by that many dB while the layer lasts (so speech stays understandable under a loud sound).
+        The layer's volume slider (c.vol) scales the sound. Any file ffmpeg can read works (wav, mp3, ogg, opus, flac ...).
+        Needs ffmpeg 4.4 or newer (amix normalize=0)."""
+        play = max(0.0, self.end - self.start)
+        delay = self.start - self.s0
+        skip = max(0.0, -delay)             # the stream began after the sound did: drop the part that is already over
+        play -= skip
+        if play < 0.01:
+            return f"[{self.src}]anull[{self.dst}]"
+        quoted = str(path).replace("\\", "\\\\").replace("'", "'\\''")
+        chain = [f"amovie='{quoted}'"]
+        chain.append(f"atrim=start={skip:.4f}:duration={play:.4f}" if skip else f"atrim=duration={play:.4f}")
+        chain.append("asetpts=PTS-STARTPTS")
+        fade = max(0.0, min(float(fade_out), play))
+        if fade > 0.001:
+            chain.append(f"afade=t=out:st={play - fade:.4f}:d={fade:.4f}")
+        gain = (10.0 ** (float(gain_db) / 20.0)) * max(0.0, self.vol)
+        chain.append(f"volume={gain:.4f}")
+        chain.append("alimiter=limit=0.97:level=disabled")       # a boosted sound must not clip
+        if delay > 0.001:
+            ms = int(round(delay * 1000))
+            chain.append(f"adelay=delays={ms}:all=1")
+        x, d = self.tmp("snd"), self.tmp("duck")
+        main = self.src
+        parts = [",".join(chain) + f"[{x}]"]
+        if duck_db and float(duck_db) > 0:
+            lin = 10.0 ** (-float(duck_db) / 20.0)
+            parts.append(f"[{self.src}]volume={lin:.4f}:enable='{self.enable}'[{d}]")
+            main = d
+        norm = ":normalize=0" if _amix_has_normalize() else ""
+        parts.append(f"[{main}][{x}]amix=inputs=2:duration=first:dropout_transition=0{norm}[{self.dst}]")
+        return ";".join(parts)
 
     # ---- fast path: draw the effect with Pillow, overlay it with ffmpeg ----
 
@@ -305,12 +372,21 @@ def build_video(eff, params, start, end, src, dst, **kw):
     return f"[{src}]{frag}[{dst}]"
 
 
-def build_audio(eff, params, start, end, off=0.0):
-    c = Ctx(eff, params, start, end, "audio", off=off)
+def build_audio(eff, params, start, end, off=0.0, s0=None, vol=1.0, src="__AS__", dst="__AD__", tag="__AT__"):
+    """The effect's ffmpeg fragment: a plain filter chain, or - when it names [c.dst] - a graph fragment that reads [c.src]
+    (e.g. one built with c.mix_sound()). The default labels are placeholders the caller substitutes (see is_audio_graph)."""
+    c = Ctx(eff, params, start, end, "audio", src=src, dst=dst, tag=tag, off=off, s0=s0, vol=vol)
     frag = eff.build(c)
     if not isinstance(frag, str) or not frag.strip():
         raise ValueError(f"effect {eff.id!r} returned no filter")
-    return frag.strip()
+    frag = frag.strip()
+    if f"[{dst}]" not in frag and (frag.startswith("[") or ";" in frag):
+        raise ValueError(f"effect {eff.id!r}: an audio graph fragment must write its result to [c.dst]")
+    return frag
+
+
+def is_audio_graph(frag, dst="__AD__"):
+    return f"[{dst}]" in frag
 
 
 # ---------------------------------------------------------------------------

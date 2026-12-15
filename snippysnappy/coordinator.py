@@ -607,7 +607,7 @@ def _local_window_roster_entries():
     entries = []
     for app in _LOCAL_WINDOWS:
         app._ensure_documents_initialized()
-        entries.append({"kind": "window", "window_id": app.window_id, "label": window_name(app), "tab_count": len(app.documents), "tab_labels": window_tab_labels(app), "hidden": bool(getattr(app, "_hidden", False))})
+        entries.append({"kind": "window", "window_id": app.window_id, "label": window_name(app), "tab_count": len(app.documents), "tab_labels": window_tab_labels(app), "active_tab": int(getattr(app, "current_document_index", 0)), "hidden": bool(getattr(app, "_hidden", False))})
     for pin in _LOCAL_PINS:
         entries.append({"kind": "pin", "window_id": pin.window_id, "label": window_name(pin), "tab_count": 1})
     for rec in _LOCAL_RECORDERS:
